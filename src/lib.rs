@@ -10,12 +10,12 @@ use syn::{
 const FUNC_ATTR: &str = "func";
 const ASSOC_ATTR: &str = "assoc";
 
+#[manyhow::manyhow]
 #[proc_macro_derive(Assoc, attributes(func, assoc))]
-pub fn derive_assoc(input: TokenStream) -> TokenStream {
-    impl_macro(&syn::parse(input).expect("Failed to parse macro input"))
+pub fn derive_assoc(input: TokenStream) -> Result<TokenStream> {
+    impl_macro(&syn::parse(input)?)
         //.map(|t| {println!("{}", quote!(#t)); t})
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
+        .map(From::from)
 }
 
 fn impl_macro(ast: &syn::DeriveInput) -> Result<proc_macro2::TokenStream> {
@@ -77,7 +77,7 @@ fn impl_macro(ast: &syn::DeriveInput) -> Result<proc_macro2::TokenStream> {
                             trait_impl_for_other,
                         )?);
                     }
-                    impls.push(build_impl(imp, &methods));
+                    impls.push(build_impl(&imp, &methods));
                 }
             }
         }
@@ -94,7 +94,7 @@ fn impl_macro(ast: &syn::DeriveInput) -> Result<proc_macro2::TokenStream> {
     Ok(quote! { #(#impls)* })
 }
 
-fn build_impl(imp: DeriveImpl, methods: &[proc_macro2::TokenStream]) -> proc_macro2::TokenStream {
+fn build_impl(imp: &DeriveImpl, methods: &[proc_macro2::TokenStream]) -> proc_macro2::TokenStream {
     let unsafety = &imp.unsafety;
     let generics = &imp.generics;
     let where_clause = &generics.where_clause;
@@ -156,7 +156,7 @@ fn build_function(
     let is_option = if let syn::ReturnType::Type(_, ty) = &func.sig.output {
         let s = quote!(#ty).to_string();
         let trimmed = s.trim();
-        trimmed.starts_with("Option") && trimmed.len() > 6 && trimmed[6..].trim().starts_with("<")
+        trimmed.starts_with("Option") && trimmed.len() > 6 && trimmed[6..].trim().starts_with('<')
     } else {
         false
     };
@@ -169,7 +169,7 @@ fn build_function(
                 associated_funcs.iter().cloned(),
                 is_option,
                 is_reverse,
-                &func.def,
+                func.def.as_ref(),
                 &enum_path,
             )
         })
@@ -239,7 +239,7 @@ fn build_variant_arm(
     mut assoc_funcs: impl Iterator<Item = syn::Ident>,
     is_option: bool,
     is_reverse: bool,
-    def: &Option<proc_macro2::TokenStream>,
+    def: Option<&proc_macro2::TokenStream>,
     enum_path: &proc_macro2::TokenStream,
 ) -> Result<(proc_macro2::TokenStream, Wildcard)> {
     // Partially parse associations
@@ -258,7 +258,7 @@ fn build_fwd_assoc(
     variant: &Variant,
     is_option: bool,
     func_ident: &syn::Ident,
-    def: &Option<proc_macro2::TokenStream>,
+    def: Option<&proc_macro2::TokenStream>,
     enum_path: &proc_macro2::TokenStream,
 ) -> Result<(proc_macro2::TokenStream, Wildcard)> {
     let var_ident = &variant.ident;
@@ -290,7 +290,7 @@ fn build_fwd_assoc(
                 .collect::<Vec<proc_macro2::TokenStream>>();
             quote!((#(#unnamed),*))
         }
-        _ => quote!(),
+        syn::Fields::Unit => quote!(),
     };
     let assocs = assocs
         .filter_map(|assoc| {
@@ -310,7 +310,7 @@ fn build_fwd_assoc(
             } else {
                 Err(Error::new_spanned(
                     variant,
-                    format!("Missing `assoc` attribute for {}", func_ident),
+                    format!("Missing `assoc` attribute for {func_ident}"),
                 ))
             }
         }
@@ -328,7 +328,7 @@ fn build_fwd_assoc(
         }
         _ => Err(Error::new_spanned(
             variant,
-            format!("Too many `assoc` attributes for {}", func_ident),
+            format!("Too many `assoc` attributes for {func_ident}"),
         )),
     }
     .map(|toks| (toks, Wildcard::None))
@@ -353,7 +353,7 @@ fn build_rev_assoc(
     let mut concrete_pats: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut wildcard_pat: Option<proc_macro2::TokenStream> = None;
     let mut wildcard_status = Wildcard::False;
-    for pat in assocs.iter() {
+    for pat in &assocs {
         if !matches!(variant.fields, syn::Fields::Unit) {
             return Err(Error::new_spanned(
                 variant,
@@ -604,7 +604,7 @@ impl Association {
                             .map(|tokens| {
                                 tokens
                                     .into_iter()
-                                    .map(|tokens| tokens.into())
+                                    .map(From::from)
                                     .collect::<Vec<Self>>()
                             })
                             .ok()
@@ -615,7 +615,7 @@ impl Association {
                             .map(|tokens| {
                                 tokens
                                     .into_iter()
-                                    .map(|tokens| tokens.into())
+                                    .map(From::from)
                                     .collect::<Vec<Self>>()
                             })
                             .ok()
