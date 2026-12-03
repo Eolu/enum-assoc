@@ -149,6 +149,34 @@ fn test_field_access() {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct RevMarker;
+
+#[derive(Assoc, Debug, PartialEq, Eq)]
+#[func(pub fn from_tag(tag: u8) -> Option<Self>)]
+enum ReverseByName {
+    #[assoc(from_tag = 1)]
+    Named { marker: RevMarker },
+    #[assoc(from_tag = 2)]
+    Unnamed(RevMarker),
+    #[assoc(from_tag = 3)]
+    Unit,
+}
+
+#[test]
+fn test_rev_unit_struct_fields() {
+    assert_eq!(
+        ReverseByName::from_tag(1),
+        Some(ReverseByName::Named { marker: RevMarker })
+    );
+    assert_eq!(
+        ReverseByName::from_tag(2),
+        Some(ReverseByName::Unnamed(RevMarker))
+    );
+    assert_eq!(ReverseByName::from_tag(3), Some(ReverseByName::Unit));
+    assert_eq!(ReverseByName::from_tag(9), None);
+}
+
 #[test]
 fn test_rev() {
     use some_mod::TestEnum3;

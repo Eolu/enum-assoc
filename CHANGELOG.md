@@ -1,3 +1,7 @@
+# Unreleased
+
+- Reverse associations can construct tuple and struct variants when every field type is a unit struct in scope. The field is built by naming that type. The unit value `()` can be named the same way.
+
 # 1.4.2
 
 - `func` attributes can now contain `impl` blocks, allowing trait methods (and inherent impl blocks) to be generated directly. Methods may use an `as <ident>` association alias when several methods share a name.

@@ -3,8 +3,8 @@
 use proc_macro::TokenStream;
 use quote::{ToTokens, quote};
 use syn::{
-    Error, FnArg, Result, Token, Type, Variant, braced, parenthesized, parse::Parser,
-    punctuated::Punctuated, spanned::Spanned,
+    Error, FieldValue, FieldsNamed, FieldsUnnamed, FnArg, Result, Token, Type, Variant, braced,
+    parenthesized, parse::Parser, parse_quote_spanned, punctuated::Punctuated, spanned::Spanned,
 };
 
 const FUNC_ATTR: &str = "func";
@@ -340,7 +340,6 @@ fn build_rev_assoc(
     is_option: bool,
     enum_path: &proc_macro2::TokenStream,
 ) -> Result<(proc_macro2::TokenStream, Wildcard)> {
-    let var_ident = &variant.ident;
     let assocs = assocs
         .filter_map(|assoc| {
             if let AssociationType::Reverse(pat) = assoc.assoc {
@@ -350,21 +349,20 @@ fn build_rev_assoc(
             }
         })
         .collect::<Result<Vec<syn::Pat>>>()?;
+    if assocs.is_empty() {
+        return Ok((quote!(), Wildcard::False));
+    }
+    let constructed = reverse_variant_expr(variant, enum_path)?;
     let mut concrete_pats: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut wildcard_pat: Option<proc_macro2::TokenStream> = None;
     let mut wildcard_status = Wildcard::False;
     for pat in &assocs {
-        if !matches!(variant.fields, syn::Fields::Unit) {
-            return Err(Error::new_spanned(
-                variant,
-                "Reverse associations not allowed for tuple or struct-like variants",
-            ));
-        }
-        let arm = if is_option {
-            quote!(#pat => Some(#enum_path::#var_ident),)
+        let arm_rhs = if is_option {
+            quote!(Some(#constructed))
         } else {
-            quote!(#pat => #enum_path::#var_ident,)
+            constructed.clone()
         };
+        let arm = quote!(#pat => #arm_rhs,);
         if matches!(pat, syn::Pat::Wild(_)) {
             if wildcard_pat.is_some() {
                 return Err(syn::Error::new_spanned(
@@ -382,6 +380,109 @@ fn build_rev_assoc(
         concrete_pats.push(wildcard_pat)
     }
     Ok((quote!(#(#concrete_pats) *), wildcard_status))
+}
+
+fn reverse_variant_expr(
+    variant: &Variant,
+    enum_path: &proc_macro2::TokenStream,
+) -> Result<proc_macro2::TokenStream> {
+    let var_ident = &variant.ident;
+    match &variant.fields {
+        syn::Fields::Named(FieldsNamed { brace_token, named }) => {
+            let items = named
+                .iter()
+                .map(|field| {
+                    let name = field.ident.as_ref().ok_or_else(|| {
+                        Error::new_spanned(field, "struct variant field is missing a name")
+                    })?;
+                    let expr = unit_struct_expr(&field.ty)?;
+                    Ok::<FieldValue, Error>(parse_quote_spanned! { field.span() => #name: #expr })
+                })
+                .collect::<Result<Punctuated<FieldValue, Token![,]>>>()?;
+            let mut arm_rhs = quote!(#enum_path::#var_ident);
+            brace_token.surround(&mut arm_rhs, |tokens| items.to_tokens(tokens));
+            Ok(arm_rhs)
+        }
+        syn::Fields::Unnamed(FieldsUnnamed {
+            paren_token,
+            unnamed,
+        }) => {
+            let items = unnamed
+                .iter()
+                .map(|field| unit_struct_expr(&field.ty))
+                .collect::<Result<Punctuated<syn::Expr, Token![,]>>>()?;
+            let mut arm_rhs = quote!(#enum_path::#var_ident);
+            paren_token.surround(&mut arm_rhs, |tokens| items.to_tokens(tokens));
+            Ok(arm_rhs)
+        }
+        syn::Fields::Unit => Ok(quote!(#enum_path::#var_ident)),
+    }
+}
+
+fn unit_struct_expr(ty: &syn::Type) -> Result<syn::Expr> {
+    let bare = peel_type(ty);
+    if let syn::Type::Tuple(tuple) = bare
+        && tuple.elems.is_empty()
+    {
+        return Ok(parse_quote_spanned! { ty.span() => () });
+    }
+    let syn::Type::Path(type_path) = bare else {
+        return Err(Error::new_spanned(ty, unit_struct_required(ty)));
+    };
+    if is_primitive_path(&type_path.path) {
+        return Err(Error::new_spanned(ty, unit_struct_required(ty)));
+    }
+    Ok(syn::Expr::Path(syn::ExprPath {
+        attrs: Vec::new(),
+        qself: type_path.qself.clone(),
+        path: type_path.path.clone(),
+    }))
+}
+
+fn unit_struct_required(ty: &syn::Type) -> String {
+    format!(
+        "this field is constructed by naming its type (`{}`), which must be a unit struct in scope",
+        quote!(#ty)
+    )
+}
+
+fn peel_type(ty: &syn::Type) -> &syn::Type {
+    match ty {
+        syn::Type::Group(group) => peel_type(&group.elem),
+        syn::Type::Paren(paren) => peel_type(&paren.elem),
+        other => other,
+    }
+}
+
+fn is_primitive_path(path: &syn::Path) -> bool {
+    let Some(segment) = path.segments.first() else {
+        return false;
+    };
+    path.leading_colon.is_none()
+        && path.segments.len() == 1
+        && matches!(segment.arguments, syn::PathArguments::None)
+        && matches!(
+            segment.ident.to_string().as_str(),
+            "bool"
+                | "char"
+                | "str"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "f16"
+                | "f32"
+                | "f64"
+                | "f128"
+                | "usize"
+                | "isize"
+        )
 }
 
 /// A container for a function parsed within a `func` attribute. Note that the
@@ -625,5 +726,67 @@ impl Association {
                 }
             })
             .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::impl_macro;
+
+    fn expand(input: syn::DeriveInput) -> Result<String, String> {
+        impl_macro(&input)
+            .map(|tokens| tokens.to_string())
+            .map_err(|err| err.to_string())
+    }
+
+    fn normalized(tokens: &str) -> String {
+        tokens.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn names_unit_struct_fields() {
+        let input: syn::DeriveInput = syn::parse_quote! {
+            #[func(fn from_tag(tag: u8) -> Self)]
+            enum E {
+                #[assoc(from_tag = 1)]
+                ByName { marker: Marker, nested: other::Marker },
+                #[assoc(from_tag = 2)]
+                Generic(Tag<u8>),
+                #[assoc(from_tag = 3)]
+                Empty { unit: () },
+                #[assoc(from_tag = 4)]
+                Unit,
+            }
+        };
+        let output = normalized(&expand(input).unwrap());
+        assert!(
+            output.contains("1 => Self :: ByName { marker : Marker , nested : other :: Marker }")
+        );
+        assert!(output.contains("2 => Self :: Generic (Tag :: < u8 >)"));
+        assert!(output.contains("3 => Self :: Empty { unit : () }"));
+        assert!(output.contains("4 => Self :: Unit"));
+    }
+
+    #[test]
+    fn rejects_non_unit_struct_fields() {
+        let input: syn::DeriveInput = syn::parse_quote! {
+            #[func(fn from_tag(tag: u8) -> Self)]
+            enum E {
+                #[assoc(from_tag = 1)]
+                Bad(u8),
+            }
+        };
+        let err = expand(input).unwrap_err();
+        assert!(err.contains("unit struct"), "{err}");
+
+        let input: syn::DeriveInput = syn::parse_quote! {
+            #[func(fn from_tag(tag: u8) -> Self)]
+            enum E {
+                #[assoc(from_tag = 1)]
+                Bad { text: &'static str },
+            }
+        };
+        let err = expand(input).unwrap_err();
+        assert!(err.contains("unit struct"), "{err}");
     }
 }
