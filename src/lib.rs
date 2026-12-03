@@ -29,7 +29,14 @@ fn impl_macro(ast: &syn::DeriveInput) -> Result<proc_macro2::TokenStream> {
         .filter(|attr| attr.path().is_ident(FUNC_ATTR))
         .map(|attr| syn::parse2::<DeriveFuncs>(attr.meta.to_token_stream()))
         .collect::<Result<Vec<DeriveFuncs>>>()?;
+    let enum_default_fields = assoc_default_flag(&ast.attrs, false)?;
     let variants: Vec<&Variant> = if let syn::Data::Enum(data) = &ast.data {
+        for variant in &data.variants {
+            assoc_default_flag(&variant.attrs, true)?;
+            for field in variant.fields.iter() {
+                assoc_default_flag(&field.attrs, false)?;
+            }
+        }
         data.variants.iter().collect()
     } else {
         panic!("#[derive(Assoc)] only applicable to enums")
@@ -54,6 +61,7 @@ fn impl_macro(ast: &syn::DeriveInput) -> Result<proc_macro2::TokenStream> {
                     &associated_funcs,
                     name,
                     false,
+                    enum_default_fields,
                 )?),
                 DeriveItem::Impl(imp) => {
                     // A trait implementation for a type other than the enum cannot
@@ -75,6 +83,7 @@ fn impl_macro(ast: &syn::DeriveInput) -> Result<proc_macro2::TokenStream> {
                             &associated_funcs,
                             name,
                             trait_impl_for_other,
+                            enum_default_fields,
                         )?);
                     }
                     impls.push(build_impl(&imp, &methods));
@@ -132,6 +141,7 @@ fn build_function(
     associated_funcs: &[syn::Ident],
     enum_name: &syn::Ident,
     trait_impl_for_other: bool,
+    enum_default_fields: Option<bool>,
 ) -> Result<proc_macro2::TokenStream> {
     let vis = &func.vis;
     let sig = &func.sig;
@@ -171,6 +181,7 @@ fn build_function(
                 is_reverse,
                 func.def.as_ref(),
                 &enum_path,
+                enum_default_fields,
             )
         })
         .collect::<Result<Vec<(proc_macro2::TokenStream, Wildcard)>>>()?;
@@ -233,6 +244,7 @@ fn build_function(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_variant_arm(
     variant: &Variant,
     func: &syn::Ident,
@@ -241,13 +253,14 @@ fn build_variant_arm(
     is_reverse: bool,
     def: Option<&proc_macro2::TokenStream>,
     enum_path: &proc_macro2::TokenStream,
+    enum_default_fields: Option<bool>,
 ) -> Result<(proc_macro2::TokenStream, Wildcard)> {
     // Partially parse associations
     let assocs = Association::get_variant_assocs(variant, is_reverse).filter(|assoc| {
         assoc.func == *func || assoc_funcs.any(|assoc_func| assoc_func == assoc.func)
     });
     if is_reverse {
-        build_rev_assoc(assocs, variant, is_option, enum_path)
+        build_rev_assoc(assocs, variant, is_option, enum_path, enum_default_fields)
     } else {
         build_fwd_assoc(assocs, variant, is_option, func, def, enum_path)
     }
@@ -339,6 +352,7 @@ fn build_rev_assoc(
     variant: &Variant,
     is_option: bool,
     enum_path: &proc_macro2::TokenStream,
+    enum_default_fields: Option<bool>,
 ) -> Result<(proc_macro2::TokenStream, Wildcard)> {
     let assocs = assocs
         .filter_map(|assoc| {
@@ -352,7 +366,13 @@ fn build_rev_assoc(
     if assocs.is_empty() {
         return Ok((quote!(), Wildcard::False));
     }
-    let constructed = reverse_variant_expr(variant, enum_path)?;
+    let variant_default_fields = assoc_default_flag(&variant.attrs, true)?;
+    let constructed = reverse_variant_expr(
+        variant,
+        enum_path,
+        variant_default_fields,
+        enum_default_fields,
+    )?;
     let mut concrete_pats: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut wildcard_pat: Option<proc_macro2::TokenStream> = None;
     let mut wildcard_status = Wildcard::False;
@@ -382,9 +402,143 @@ fn build_rev_assoc(
     Ok((quote!(#(#concrete_pats) *), wildcard_status))
 }
 
+/// `None` inherits from the wider scope. `Some(true)` fills fields with
+/// `Default::default()`. `Some(false)` constructs each field by naming its type.
+///
+/// The flag is the bare word `default` or `!default` inside `#[assoc(...)]`, and
+/// may share that list with `name = value` associations when `allow_associations`
+/// is set.
+fn assoc_default_flag(attrs: &[syn::Attribute], allow_associations: bool) -> Result<Option<bool>> {
+    let mut found = None;
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident(ASSOC_ATTR)) {
+        let syn::Meta::List(meta_list) = &attr.meta else {
+            if allow_associations {
+                continue;
+            }
+            return Err(Error::new_spanned(
+                attr,
+                "`assoc` here only accepts `default` or `!default`",
+            ));
+        };
+        let (flag, rest) = split_default_flags(meta_list.tokens.clone())?;
+        if !rest.is_empty() && !allow_associations {
+            return Err(Error::new_spanned(
+                attr,
+                "`assoc` here only accepts `default` or `!default`",
+            ));
+        }
+        if let Some(value) = flag {
+            if found.is_some() {
+                return Err(Error::new_spanned(
+                    attr,
+                    "duplicate `default` option in `assoc`",
+                ));
+            }
+            found = Some(value);
+        } else if rest.is_empty() && !allow_associations {
+            return Err(Error::new_spanned(attr, "expected `default` or `!default`"));
+        }
+    }
+    Ok(found)
+}
+
+/// Split bare `default` / `!default` items out of an `assoc` list. Other items
+/// are returned unchanged so they can be parsed as associations.
+fn split_default_flags(
+    tokens: proc_macro2::TokenStream,
+) -> Result<(Option<bool>, proc_macro2::TokenStream)> {
+    fn parse(input: syn::parse::ParseStream) -> Result<(Option<bool>, proc_macro2::TokenStream)> {
+        let mut default_fields = None;
+        let mut rest = proc_macro2::TokenStream::new();
+        let mut rest_items = 0usize;
+        while !input.is_empty() {
+            if peek_default_flag(input) {
+                let (value, span) = parse_default_flag(input)?;
+                if let Some(prev) = default_fields {
+                    let msg = if prev == value {
+                        "duplicate `default`"
+                    } else {
+                        "conflicting `default` and `!default`"
+                    };
+                    return Err(Error::new(span, msg));
+                }
+                default_fields = Some(value);
+            } else {
+                let item = take_until_comma(input)?;
+                if rest_items > 0 {
+                    rest.extend(quote!(,));
+                }
+                rest.extend(item);
+                rest_items += 1;
+            }
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<Token![,]>()?;
+        }
+        Ok((default_fields, rest))
+    }
+    Parser::parse2(parse, tokens)
+}
+
+fn peek_default_flag(input: syn::parse::ParseStream) -> bool {
+    let fork = input.fork();
+    if fork.peek(Token![!]) {
+        if fork.parse::<Token![!]>().is_err() {
+            return false;
+        }
+        let Ok(ident) = fork.parse::<syn::Ident>() else {
+            return false;
+        };
+        return ident == "default";
+    }
+    let Ok(ident) = fork.parse::<syn::Ident>() else {
+        return false;
+    };
+    ident == "default" && (fork.is_empty() || fork.peek(Token![,]))
+}
+
+fn parse_default_flag(input: syn::parse::ParseStream) -> Result<(bool, proc_macro2::Span)> {
+    if input.peek(Token![!]) {
+        let bang: Token![!] = input.parse()?;
+        let ident: syn::Ident = input.parse()?;
+        if ident != "default" {
+            return Err(Error::new(ident.span(), "expected `default` after `!`"));
+        }
+        if !(input.is_empty() || input.peek(Token![,])) {
+            return Err(Error::new(
+                ident.span(),
+                "`!default` is a bare option and cannot be assigned",
+            ));
+        }
+        Ok((false, bang.span))
+    } else {
+        let ident: syn::Ident = input.parse()?;
+        Ok((true, ident.span()))
+    }
+}
+
+fn take_until_comma(input: syn::parse::ParseStream) -> Result<proc_macro2::TokenStream> {
+    let mut item = proc_macro2::TokenStream::new();
+    while !input.is_empty() && !input.peek(Token![,]) {
+        let tt = input.step(|cursor| {
+            cursor
+                .token_tree()
+                .ok_or_else(|| cursor.error("expected token"))
+        })?;
+        item.extend(std::iter::once(tt));
+    }
+    if item.is_empty() {
+        return Err(input.error("expected an `assoc` item"));
+    }
+    Ok(item)
+}
+
 fn reverse_variant_expr(
     variant: &Variant,
     enum_path: &proc_macro2::TokenStream,
+    variant_default_fields: Option<bool>,
+    enum_default_fields: Option<bool>,
 ) -> Result<proc_macro2::TokenStream> {
     let var_ident = &variant.ident;
     match &variant.fields {
@@ -395,7 +549,8 @@ fn reverse_variant_expr(
                     let name = field.ident.as_ref().ok_or_else(|| {
                         Error::new_spanned(field, "struct variant field is missing a name")
                     })?;
-                    let expr = unit_struct_expr(&field.ty)?;
+                    let expr =
+                        field_value_expr(field, variant_default_fields, enum_default_fields)?;
                     Ok::<FieldValue, Error>(parse_quote_spanned! { field.span() => #name: #expr })
                 })
                 .collect::<Result<Punctuated<FieldValue, Token![,]>>>()?;
@@ -409,7 +564,7 @@ fn reverse_variant_expr(
         }) => {
             let items = unnamed
                 .iter()
-                .map(|field| unit_struct_expr(&field.ty))
+                .map(|field| field_value_expr(field, variant_default_fields, enum_default_fields))
                 .collect::<Result<Punctuated<syn::Expr, Token![,]>>>()?;
             let mut arm_rhs = quote!(#enum_path::#var_ident);
             paren_token.surround(&mut arm_rhs, |tokens| items.to_tokens(tokens));
@@ -419,7 +574,54 @@ fn reverse_variant_expr(
     }
 }
 
-fn unit_struct_expr(ty: &syn::Type) -> Result<syn::Expr> {
+fn field_value_expr(
+    field: &syn::Field,
+    variant_default_fields: Option<bool>,
+    enum_default_fields: Option<bool>,
+) -> Result<syn::Expr> {
+    let field_default_fields = assoc_default_flag(&field.attrs, false)?;
+    let use_default = field_default_fields
+        .or(variant_default_fields)
+        .or(enum_default_fields)
+        .unwrap_or(false);
+    if use_default {
+        Ok(parse_quote_spanned! { field.span() => ::core::default::Default::default() })
+    } else {
+        unit_struct_expr(
+            &field.ty,
+            default_opt_out(
+                field_default_fields,
+                variant_default_fields,
+                enum_default_fields,
+            ),
+        )
+    }
+}
+
+enum DefaultOptOut {
+    Field,
+    Variant,
+    Enum,
+    Unset,
+}
+
+fn default_opt_out(
+    field_default_fields: Option<bool>,
+    variant_default_fields: Option<bool>,
+    enum_default_fields: Option<bool>,
+) -> DefaultOptOut {
+    if field_default_fields == Some(false) {
+        DefaultOptOut::Field
+    } else if variant_default_fields == Some(false) {
+        DefaultOptOut::Variant
+    } else if enum_default_fields == Some(false) {
+        DefaultOptOut::Enum
+    } else {
+        DefaultOptOut::Unset
+    }
+}
+
+fn unit_struct_expr(ty: &syn::Type, opt_out: DefaultOptOut) -> Result<syn::Expr> {
     let bare = peel_type(ty);
     if let syn::Type::Tuple(tuple) = bare
         && tuple.elems.is_empty()
@@ -427,10 +629,10 @@ fn unit_struct_expr(ty: &syn::Type) -> Result<syn::Expr> {
         return Ok(parse_quote_spanned! { ty.span() => () });
     }
     let syn::Type::Path(type_path) = bare else {
-        return Err(Error::new_spanned(ty, unit_struct_required(ty)));
+        return Err(Error::new_spanned(ty, unit_struct_required(ty, opt_out)));
     };
     if is_primitive_path(&type_path.path) {
-        return Err(Error::new_spanned(ty, unit_struct_required(ty)));
+        return Err(Error::new_spanned(ty, unit_struct_required(ty, opt_out)));
     }
     Ok(syn::Expr::Path(syn::ExprPath {
         attrs: Vec::new(),
@@ -439,9 +641,21 @@ fn unit_struct_expr(ty: &syn::Type) -> Result<syn::Expr> {
     }))
 }
 
-fn unit_struct_required(ty: &syn::Type) -> String {
+fn unit_struct_required(ty: &syn::Type, opt_out: DefaultOptOut) -> String {
+    let why = match opt_out {
+        DefaultOptOut::Field => {
+            "this field opts out of `Default` filling with `#[assoc(!default)]`, so"
+        }
+        DefaultOptOut::Variant => {
+            "this variant opts out of `Default` filling with `#[assoc(!default)]`, so"
+        }
+        DefaultOptOut::Enum => {
+            "this enum opts out of `Default` filling with `#[assoc(!default)]`, so"
+        }
+        DefaultOptOut::Unset => "without `#[assoc(default)]`,",
+    };
     format!(
-        "this field is constructed by naming its type (`{}`), which must be a unit struct in scope",
+        "{why} this field is constructed by naming its type (`{}`), which must be a unit struct in scope. Opt into `Default::default()` with `#[assoc(default)]` on the field, variant, or enum",
         quote!(#ty)
     )
 }
@@ -698,10 +912,16 @@ impl Association {
             .filter(|assoc_attr| assoc_attr.path().is_ident(ASSOC_ATTR))
             .filter_map(move |attr| {
                 if let syn::Meta::List(meta_list) = &attr.meta {
+                    let Ok((_, rest)) = split_default_flags(meta_list.tokens.clone()) else {
+                        return None;
+                    };
+                    if rest.is_empty() {
+                        return None;
+                    }
                     if is_reverse {
                         let parser = Punctuated::<ReverseAssocTokens, Token![,]>::parse_terminated;
                         parser
-                            .parse2(meta_list.tokens.clone())
+                            .parse2(rest)
                             .map(|tokens| {
                                 tokens
                                     .into_iter()
@@ -712,7 +932,7 @@ impl Association {
                     } else {
                         let parser = Punctuated::<ForwardAssocTokens, Token![,]>::parse_terminated;
                         parser
-                            .parse2(meta_list.tokens.clone())
+                            .parse2(rest)
                             .map(|tokens| {
                                 tokens
                                     .into_iter()
@@ -744,31 +964,84 @@ mod tests {
     }
 
     #[test]
-    fn names_unit_struct_fields() {
+    fn names_unit_struct_fields_unless_assoc_default_opts_in() {
         let input: syn::DeriveInput = syn::parse_quote! {
             #[func(fn from_tag(tag: u8) -> Self)]
             enum E {
                 #[assoc(from_tag = 1)]
                 ByName { marker: Marker, nested: other::Marker },
-                #[assoc(from_tag = 2)]
-                Generic(Tag<u8>),
+                #[assoc(default, from_tag = 2)]
+                ByDefault { n: u8 },
                 #[assoc(from_tag = 3)]
-                Empty { unit: () },
+                Mixed {
+                    marker: Marker,
+                    #[assoc(default)]
+                    n: u8,
+                },
                 #[assoc(from_tag = 4)]
-                Unit,
+                Tuple(Marker, #[assoc(default)] u8),
+                #[assoc(from_tag = 5)]
+                Generic(Tag<u8>),
+                #[assoc(from_tag = 6)]
+                Empty { unit: () },
             }
         };
         let output = normalized(&expand(input).unwrap());
         assert!(
             output.contains("1 => Self :: ByName { marker : Marker , nested : other :: Marker }")
         );
-        assert!(output.contains("2 => Self :: Generic (Tag :: < u8 >)"));
-        assert!(output.contains("3 => Self :: Empty { unit : () }"));
-        assert!(output.contains("4 => Self :: Unit"));
+        assert!(output.contains(
+            "2 => Self :: ByDefault { n : :: core :: default :: Default :: default () }"
+        ));
+        assert!(output.contains("3 => Self :: Mixed { marker : Marker , n : :: core :: default :: Default :: default () }"));
+        assert!(
+            output.contains(
+                "4 => Self :: Tuple (Marker , :: core :: default :: Default :: default ())"
+            )
+        );
+        assert!(output.contains("5 => Self :: Generic (Tag :: < u8 >)"));
+        assert!(output.contains("6 => Self :: Empty { unit : () }"));
     }
 
     #[test]
-    fn rejects_non_unit_struct_fields() {
+    fn narrowest_assoc_default_wins() {
+        let input: syn::DeriveInput = syn::parse_quote! {
+            #[assoc(default)]
+            #[func(fn from_tag(tag: u8) -> Self)]
+            enum E {
+                #[assoc(from_tag = 1)]
+                Inherited(u8),
+                #[assoc(from_tag = 2, !default)]
+                OptOut { marker: Marker },
+                #[assoc(!default, from_tag = 3)]
+                FieldOptIn {
+                    marker: Marker,
+                    #[assoc(default)]
+                    n: u8,
+                },
+                #[assoc(from_tag = 4)]
+                FieldOptOut {
+                    #[assoc(!default)]
+                    marker: Marker,
+                    n: u8,
+                },
+            }
+        };
+        let output = normalized(&expand(input).unwrap());
+        assert!(
+            output.contains("1 => Self :: Inherited (:: core :: default :: Default :: default ())")
+        );
+        assert!(output.contains("2 => Self :: OptOut { marker : Marker }"));
+        assert!(output.contains(
+            "3 => Self :: FieldOptIn { marker : Marker , n : :: core :: default :: Default :: default () }"
+        ));
+        assert!(output.contains(
+            "4 => Self :: FieldOptOut { marker : Marker , n : :: core :: default :: Default :: default () }"
+        ));
+    }
+
+    #[test]
+    fn rejects_non_unit_struct_fields_without_opt_in() {
         let input: syn::DeriveInput = syn::parse_quote! {
             #[func(fn from_tag(tag: u8) -> Self)]
             enum E {
@@ -778,15 +1051,51 @@ mod tests {
         };
         let err = expand(input).unwrap_err();
         assert!(err.contains("unit struct"), "{err}");
+        assert!(err.contains("assoc(default)"), "{err}");
 
         let input: syn::DeriveInput = syn::parse_quote! {
+            #[assoc(default)]
             #[func(fn from_tag(tag: u8) -> Self)]
             enum E {
-                #[assoc(from_tag = 1)]
+                #[assoc(!default, from_tag = 1)]
                 Bad { text: &'static str },
             }
         };
         let err = expand(input).unwrap_err();
+        assert!(err.contains("opts out"), "{err}");
         assert!(err.contains("unit struct"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_assoc_default() {
+        let input: syn::DeriveInput = syn::parse_quote! {
+            #[assoc(default)]
+            #[assoc(!default)]
+            #[func(fn from_tag(tag: u8) -> Self)]
+            enum E {
+                #[assoc(from_tag = _)]
+                Unit,
+            }
+        };
+        let err = expand(input).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn default_bareword_does_not_consume_default_association() {
+        let input: syn::DeriveInput = syn::parse_quote! {
+            #[func(fn default(v: u8) -> Option<Self>)]
+            enum E {
+                #[assoc(default = 1)]
+                Unit,
+                #[assoc(default, default = 2)]
+                WithField { n: u8 },
+            }
+        };
+        let output = normalized(&expand(input).unwrap());
+        assert!(output.contains("1 => Some (Self :: Unit)"));
+        assert!(output.contains(
+            "2 => Some (Self :: WithField { n : :: core :: default :: Default :: default () })"
+        ));
     }
 }

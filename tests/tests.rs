@@ -153,14 +153,67 @@ fn test_field_access() {
 struct RevMarker;
 
 #[derive(Assoc, Debug, PartialEq, Eq)]
+#[assoc(default)]
+#[func(pub fn from_tag(tag: u8) -> Option<Self>)]
+enum ReverseWithFields {
+    #[assoc(from_tag = 1)]
+    Named { left: u8, right: u8 },
+    #[assoc(from_tag = 2)]
+    Unnamed(u8, u8),
+    #[assoc(from_tag = 3)]
+    Unit,
+}
+
+#[derive(Assoc, Debug, PartialEq, Eq)]
 #[func(pub fn from_tag(tag: u8) -> Option<Self>)]
 enum ReverseByName {
     #[assoc(from_tag = 1)]
     Named { marker: RevMarker },
     #[assoc(from_tag = 2)]
     Unnamed(RevMarker),
+    #[assoc(default, from_tag = 3)]
+    WithDefault(u8),
+    #[assoc(from_tag = 4)]
+    Mixed {
+        marker: RevMarker,
+        #[assoc(default)]
+        count: u8,
+    },
+    #[assoc(from_tag = 5)]
+    Tuple(RevMarker, #[assoc(default)] u8),
+}
+
+#[derive(Assoc, Debug, PartialEq, Eq)]
+#[assoc(default)]
+#[func(pub fn from_tag(tag: u8) -> Option<Self>)]
+enum ReverseOptOut {
+    #[assoc(from_tag = 1)]
+    UsesDefault { n: u8 },
+    #[assoc(from_tag = 2, !default)]
+    UsesName { marker: RevMarker },
     #[assoc(from_tag = 3)]
-    Unit,
+    FieldOverride {
+        #[assoc(!default)]
+        marker: RevMarker,
+        n: u8,
+    },
+}
+
+#[test]
+fn test_rev_with_fields() {
+    assert_eq!(
+        ReverseWithFields::from_tag(1),
+        Some(ReverseWithFields::Named { left: 0, right: 0 })
+    );
+    assert_eq!(
+        ReverseWithFields::from_tag(2),
+        Some(ReverseWithFields::Unnamed(0, 0))
+    );
+    assert_eq!(
+        ReverseWithFields::from_tag(3),
+        Some(ReverseWithFields::Unit)
+    );
+    assert_eq!(ReverseWithFields::from_tag(4), None);
 }
 
 #[test]
@@ -173,8 +226,41 @@ fn test_rev_unit_struct_fields() {
         ReverseByName::from_tag(2),
         Some(ReverseByName::Unnamed(RevMarker))
     );
-    assert_eq!(ReverseByName::from_tag(3), Some(ReverseByName::Unit));
+    assert_eq!(
+        ReverseByName::from_tag(3),
+        Some(ReverseByName::WithDefault(0))
+    );
+    assert_eq!(
+        ReverseByName::from_tag(4),
+        Some(ReverseByName::Mixed {
+            marker: RevMarker,
+            count: 0,
+        })
+    );
+    assert_eq!(
+        ReverseByName::from_tag(5),
+        Some(ReverseByName::Tuple(RevMarker, 0))
+    );
     assert_eq!(ReverseByName::from_tag(9), None);
+}
+
+#[test]
+fn test_rev_default_opt_out() {
+    assert_eq!(
+        ReverseOptOut::from_tag(1),
+        Some(ReverseOptOut::UsesDefault { n: 0 })
+    );
+    assert_eq!(
+        ReverseOptOut::from_tag(2),
+        Some(ReverseOptOut::UsesName { marker: RevMarker })
+    );
+    assert_eq!(
+        ReverseOptOut::from_tag(3),
+        Some(ReverseOptOut::FieldOverride {
+            marker: RevMarker,
+            n: 0,
+        })
+    );
 }
 
 #[test]

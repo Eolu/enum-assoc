@@ -225,6 +225,14 @@ So for a simple reverse association to generate valid code, 1 of these 3 conditi
 
 Reverse associations may produce tuple or struct variants. Each field is constructed by naming its type, which must be a unit struct in scope, so `Marker` in `Variant { marker: Marker }` does not need to implement `Default`. The unit value `()` can be named the same way.
 
+To fill a field with `Default::default()` instead, opt in with the bare word `default` inside `#[assoc(...)]`. It can share that list with other comma-separated associations, as in `#[assoc(default, from_tag = 1)]`. The narrowest attribute wins:
+
+- On the enum, `#[assoc(default)]` applies to every field.
+- On a variant, it applies to that variant's fields and overrides the enum.
+- On a field, it applies only to that field and overrides both the variant and the enum.
+
+`!default` in the same position opts out, so a variant or field can refuse a wider opt-in (`#[assoc(!default)]` or `#[assoc(from_tag = 1, !default)]`). A bare `default` is not the same as an association for a function named `default`: `#[assoc(default = 1)]` is still that association. Fields filled with `Default::default()` must implement `Default`.
+
 ```rust
 use enum_assoc::Assoc;
 
@@ -232,20 +240,31 @@ use enum_assoc::Assoc;
 struct Marker;
 
 #[derive(Assoc, Debug, PartialEq, Eq)]
+#[assoc(default)]
 #[func(pub fn from_tag(tag: u8) -> Option<Self>)]
 enum Example {
     #[assoc(from_tag = 1)]
+    Count { n: u8 },
+    #[assoc(!default, from_tag = 2)]
     Tagged { marker: Marker },
-    #[assoc(from_tag = 2)]
-    Pair(Marker, Marker),
+    #[assoc(from_tag = 3)]
+    Mixed {
+        #[assoc(!default)]
+        marker: Marker,
+        n: u8,
+    },
 }
 
 fn main() {
+    assert_eq!(Example::from_tag(1), Some(Example::Count { n: 0 }));
     assert_eq!(
-        Example::from_tag(1),
+        Example::from_tag(2),
         Some(Example::Tagged { marker: Marker })
     );
-    assert_eq!(Example::from_tag(2), Some(Example::Pair(Marker, Marker)));
+    assert_eq!(
+        Example::from_tag(3),
+        Some(Example::Mixed { marker: Marker, n: 0 })
+    );
 }
 ```
 
@@ -269,6 +288,7 @@ And every `#[assoc(fn_name = pattern)]` attribute for reverse associations gener
     pattern => variant_name,
     pattern => variant_name { field: FieldType },
     pattern => variant_name(FieldType),
+    pattern => variant_name { field: Default::default() },
 ```
 
 ## Trait implementations

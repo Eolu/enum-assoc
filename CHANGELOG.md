@@ -1,6 +1,6 @@
 # Unreleased
 
-- Reverse associations can construct tuple and struct variants when every field type is a unit struct in scope. The field is built by naming that type. The unit value `()` can be named the same way.
+- Reverse associations can construct tuple and struct variants. Fields are built by naming their type, which must be a unit struct in scope. The bare word `default` inside `#[assoc(...)]` opts a field, variant, or the whole enum into `Default::default()` instead, and can share that list with other associations. `!default` opts back out at that level.
 
 # 1.4.2
 
