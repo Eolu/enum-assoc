@@ -1,3 +1,7 @@
+# Unreleased
+
+- Reverse associations can construct tuple and struct variants. Fields are built by naming their type, which must be a unit struct in scope. The bare word `default` inside `#[assoc(...)]` opts a field, variant, or the whole enum into `Default::default()` instead, and can share that list with other associations. `!default` opts back out at that level.
+
 # 1.4.2
 
 - `func` attributes can now contain `impl` blocks, allowing trait methods (and inherent impl blocks) to be generated directly. Methods may use an `as <ident>` association alias when several methods share a name.
