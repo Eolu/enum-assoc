@@ -21,3 +21,4 @@ proc-macro = true
 syn = {version = "3.0", features = ["full"]}
 quote = "1.0"
 proc-macro2 = "1.0"
+manyhow = "0.14.1"
