@@ -1,6 +1,6 @@
 [package]
 name = "enum-assoc"
-version = "1.4.2"
+version = "1.5.0"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 authors = ["Griffin O'Neill <gsoneill1003@gmail.com>"]
